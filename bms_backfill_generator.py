@@ -36,21 +36,50 @@ VALID_TIMESTAMP_REGEX = re.compile(
 # Regex to extract generated Bigtable delete commands from BackfillTool delete-mode output
 BT_DELETE_REGEX = re.compile(r"(bt\s+delete\s+/bigtable/[^\r\n]+)")
 
+# Strip ANSI escape sequences and XML/Excel-illegal control characters from PTY output
+ANSI_ESCAPE_REGEX = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-Z\\-_]")
+EXCEL_ILLEGAL_CHARS_REGEX = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+# Match BackfillTool Pub/Sub progress lines and interactive auth prompts
+PUBSUB_PROGRESS_REGEX = re.compile(
+    r"Published\s+([\d,]+)\s+cumulative\s+messages\s+to\s+Pub/Sub"
+)
+INTERACTIVE_PROMPT_REGEX = re.compile(
+    r"(?i)(password|passcode|\bpin\b|security\s*key|\btouch\b|yubikey|gnubby"
+    r"|fido|press\s+enter|continue\?|\[y/n\]|\[yes/no\]|verification\s+code"
+    r"|\botp\b|please\s+authenticate|gcert\b)"
+)
+
+
+def sanitize_for_excel(text: str) -> str:
+  """Strips ANSI escape sequences and openpyxl-illegal control characters."""
+  cleaned = ANSI_ESCAPE_REGEX.sub("", text)
+  return EXCEL_ILLEGAL_CHARS_REGEX.sub("", cleaned)
+
+
+def ring_completion_bell(count: int = 3, interval: float = 0.25) -> None:
+  """Emits the terminal bell character (\a) to play a notification sound."""
+  for i in range(count):
+    sys.stdout.write("\a")
+    sys.stdout.flush()
+    if i < count - 1:
+      time.sleep(interval)
+
 POPULATE_STEPS_DESCRIPTION = """
 Populate Mode Workflow Steps:
-  1. Read BMS CSV standardFieldName mapping key (.xlsx)
-  2. Read proxy_id <-> device_num_id mappings (.csv)
-  3. Match BMS timeseries data (.csv) [heavy step]
-  4. Generate per-proxyId CSVs (with COV forward-fill) and CLI command files
-  5. Write Mapping Key Matching & broken timestamps report tabs (backfill_report.xlsx)
-  6. Run backfill CLI commands (p4 g4d / g4 sync / blaze run) & record results
+1. Read BMS CSV standardFieldName mapping key (.xlsx)
+2. Read proxy_id <-> device_num_id mappings (.csv)
+3. Match BMS timeseries data (.csv) [heavy step]
+4. Generate per-proxyId CSVs (with COV forward-fill) and CLI command files
+5. Write Mapping Key Matching & broken timestamps report tabs (backfill_report.xlsx)
+6. Run backfill CLI commands (p4 g4d / g4 sync / blaze run) & record results
 """
 
 DELETE_STEPS_DESCRIPTION = """
 Delete Mode Workflow Steps:
-  1. Read proxy_id <-> device_num_id mappings (.csv) & prompt for building + start/end timestamps
-  2. Generate per-proxyId delete CSVs and delete CLI command files
-  3. Run delete CLI commands (p4 g4d / g4 sync / blaze run), extract 'bt delete' commands & write summary/report
+1. Read proxy_id <-> device_num_id mappings (.csv) & prompt for building + start/end timestamps
+2. Generate per-proxyId delete CSVs and delete CLI command files
+3. Run delete CLI commands (p4 g4d / g4 sync / blaze run), extract 'bt delete' commands & write summary/report
 """
 
 
@@ -389,7 +418,6 @@ def build_populate_cli_command(
       "blaze run \\\n"
       "java/com/google/corp/bizapps/rews/datalake/tools/backfill:backfill_tool"
       " -- \\\n"
-      '--mode="populate" \\\n'
       f'--data_file="{data_file_abs}" \\\n'
       f"--device_num_id={device_num_id.strip()} \\\n"
       '--data_field_name="points" \\\n'
@@ -542,6 +570,7 @@ def write_matching_and_cli_report(
     mappings: Optional[List[MappingRow]],
     broken_timestamps: Optional[Dict[Tuple[str, str, str, str], int]] = None,
     cli_results: Optional[List[Dict[str, str]]] = None,
+    merge_cli_results: bool = False,
 ) -> None:
   """Writes or updates backfill_report.xlsx with Mapping Key Matching, broken timestamps, and CLI Execution Results tabs."""
   header_font = Font(bold=True, color="FFFFFF")
@@ -624,8 +653,23 @@ def write_matching_and_cli_report(
       ws_broken.append([p_id, field_name, orig_ts, reason, count])
 
   # Tab 3: CLI Execution Results
+  existing_cli_rows: List[Dict[str, str]] = []
   if "CLI Execution Results" in wb.sheetnames:
     ws_cli = wb["CLI Execution Results"]
+    if merge_cli_results and cli_results:
+      for row_vals in ws_cli.iter_rows(min_row=2, values_only=True):
+        if not row_vals or row_vals[0] is None:
+          continue
+        existing_cli_rows.append({
+            "proxy_id": str(row_vals[0]),
+            "device_num_id": str(row_vals[1]) if len(row_vals) > 1 and row_vals[1] is not None else "",
+            "status": str(row_vals[2]) if len(row_vals) > 2 and row_vals[2] is not None else "",
+            "return_code": str(row_vals[3]) if len(row_vals) > 3 and row_vals[3] is not None else "",
+            "cli_file": str(row_vals[4]) if len(row_vals) > 4 and row_vals[4] is not None else "",
+            "error_log_file": str(row_vals[5]) if len(row_vals) > 5 and row_vals[5] is not None else "",
+            "bt_delete_commands": str(row_vals[6]) if len(row_vals) > 6 and row_vals[6] is not None else "",
+            "output": str(row_vals[7]) if len(row_vals) > 7 and row_vals[7] is not None else "",
+        })
     ws_cli.delete_rows(1, ws_cli.max_row)
   elif mappings is None and wb.active.title == "Sheet":
     ws_cli = wb.active
@@ -648,22 +692,39 @@ def write_matching_and_cli_report(
     cell.font = header_font
     cell.fill = header_fill
 
+  rows_to_write: List[Dict[str, str]] = []
   if cli_results:
-    for res in cli_results:
-      ws_cli.append([
-          res["proxy_id"],
-          res["device_num_id"],
-          res["status"],
-          res["return_code"],
-          res["cli_file"],
-          res.get("error_log_file", ""),
-          res.get("bt_delete_commands", ""),
-          res["output"],
-      ])
-      status_cell = ws_cli.cell(row=ws_cli.max_row, column=3)
-      status_cell.fill = (
-          ok_fill if res["status"] == "SUCCEEDED" else fail_fill
-      )
+    if merge_cli_results and existing_cli_rows:
+      updated_by_proxy = {r["proxy_id"]: r for r in cli_results}
+      seen_proxies = set()
+      for prev in existing_cli_rows:
+        p_id = prev["proxy_id"]
+        if p_id in updated_by_proxy:
+          rows_to_write.append(updated_by_proxy[p_id])
+        else:
+          rows_to_write.append(prev)
+        seen_proxies.add(p_id)
+      for res in cli_results:
+        if res["proxy_id"] not in seen_proxies:
+          rows_to_write.append(res)
+    else:
+      rows_to_write = cli_results
+
+  for res in rows_to_write:
+    ws_cli.append([
+        res["proxy_id"],
+        res["device_num_id"],
+        res["status"],
+        res["return_code"],
+        res["cli_file"],
+        res.get("error_log_file", ""),
+        sanitize_for_excel(res.get("bt_delete_commands", "")),
+        sanitize_for_excel(res["output"]),
+    ])
+    status_cell = ws_cli.cell(row=ws_cli.max_row, column=3)
+    status_cell.fill = (
+        ok_fill if res["status"] == "SUCCEEDED" else fail_fill
+    )
 
   report_path.parent.mkdir(parents=True, exist_ok=True)
   wb.save(report_path)
@@ -703,10 +764,18 @@ def discover_existing_cli_files(
   return unique_proxy_ids, device_num_ids, cli_files
 
 
+FAILED_DEVICES_FILENAME = "failed_devices.txt"
+
+
+def get_error_log_path(cli_path: Path) -> Path:
+  """Returns the expected error log path for a given *_cli_command.txt file."""
+  base_stem = re.sub(r"_cli_command$", "", cli_path.stem)
+  return (cli_path.parent / f"{base_stem}_error_log.txt").resolve()
+
+
 def write_error_log(cli_path: Path, cmd_text: str, full_output: str) -> Path:
   """Writes the full terminal output for a failed CLI execution into the device's folder."""
-  base_stem = re.sub(r"_cli_command$", "", cli_path.stem)
-  log_path = (cli_path.parent / f"{base_stem}_error_log.txt").resolve()
+  log_path = get_error_log_path(cli_path)
   log_body = (
       f"Command:\n{cmd_text}\n\n"
       + "=" * 72
@@ -716,8 +785,141 @@ def write_error_log(cli_path: Path, cmd_text: str, full_output: str) -> Path:
   return log_path
 
 
-def run_interactive_pty_command(cmd_text: str, cwd: Path) -> Tuple[int, str]:
-  """Runs a command inside a pseudo-terminal (PTY) so interactive prompts (admin_session/blaze) stream live without buffering."""
+def delete_error_logs(cli_path: Path) -> List[Path]:
+  """Deletes any *_error_log.txt files for a device after a successful run."""
+  removed: List[Path] = []
+  expected = get_error_log_path(cli_path)
+  candidates = {expected}
+  if cli_path.parent.is_dir():
+    for p in cli_path.parent.glob("*_error_log.txt"):
+      candidates.add(p.resolve())
+  for log_path in sorted(candidates):
+    if log_path.is_file():
+      log_path.unlink()
+      removed.append(log_path)
+  return removed
+
+
+def read_failed_devices(failed_file: Path) -> List[str]:
+  """Reads failed proxyIds (one per line) from failed_devices.txt."""
+  if not failed_file.is_file():
+    return []
+  seen = set()
+  devices: List[str] = []
+  for raw_line in failed_file.read_text(encoding="utf-8").splitlines():
+    entry = raw_line.strip()
+    if not entry or entry.startswith("#") or entry in seen:
+      continue
+    seen.add(entry)
+    devices.append(entry)
+  return devices
+
+
+def write_failed_devices(failed_file: Path, failed_proxy_ids: List[str]) -> None:
+  """Writes failed proxyIds to failed_devices.txt, or deletes the file if none remain."""
+  deduped = list(dict.fromkeys(p.strip() for p in failed_proxy_ids if p.strip()))
+  if deduped:
+    failed_file.parent.mkdir(parents=True, exist_ok=True)
+    failed_file.write_text("\n".join(deduped) + "\n", encoding="utf-8")
+  elif failed_file.is_file():
+    failed_file.unlink()
+
+
+def discover_devices_with_error_logs(cli_files: Dict[str, Path]) -> List[str]:
+  """Fallback detector for failed devices based on existing *_error_log.txt files."""
+  failed: List[str] = []
+  for proxy_id, cli_path in cli_files.items():
+    if get_error_log_path(cli_path).is_file() or (
+        cli_path.parent.is_dir()
+        and any(cli_path.parent.glob("*_error_log.txt"))
+    ):
+      failed.append(proxy_id)
+  return failed
+
+
+def maybe_filter_to_failed_devices(
+    root_dir: Path,
+    unique_proxy_ids: List[str],
+    cli_files: Dict[str, Path],
+) -> Tuple[List[str], bool]:
+  """Prompts to retry only failed devices if failed_devices.txt (or error logs) exist."""
+  failed_file = (root_dir / FAILED_DEVICES_FILENAME).resolve()
+  from_error_logs = False
+
+  if failed_file.is_file():
+    raw_failed = read_failed_devices(failed_file)
+    source_desc = f"'{failed_file}'"
+  else:
+    raw_failed = discover_devices_with_error_logs(cli_files)
+    from_error_logs = True
+    source_desc = "existing '*_error_log.txt' files"
+
+  if not raw_failed:
+    return unique_proxy_ids, False
+
+  missing = [p for p in raw_failed if p not in cli_files]
+  for p in missing:
+    print(
+        f"  Warning: failed device '{p}' has no '*_cli_command.txt' under"
+        f" '{root_dir / 'proxy_ids'}'; skipping."
+    )
+  valid_failed = [p for p in raw_failed if p in cli_files]
+  if not valid_failed:
+    return unique_proxy_ids, False
+
+  preview = ", ".join(valid_failed[:10])
+  if len(valid_failed) > 10:
+    preview += f", ... (+{len(valid_failed) - 10} more)"
+  print(
+      f"\nFound {len(valid_failed)} failed device(s) from {source_desc}: {preview}"
+  )
+  while True:
+    choice = input(
+        f"Retry ONLY these {len(valid_failed)} failed device(s)? (y/n) [default: y]: "
+    ).strip().lower()
+    if choice in ("", "y", "yes"):
+      if from_error_logs:
+        write_failed_devices(failed_file, valid_failed)
+      return valid_failed, True
+    if choice in ("n", "no"):
+      return unique_proxy_ids, False
+    print("Please enter 'y' or 'n'.")
+
+
+def count_csv_data_rows(csv_path: Path) -> int:
+  """Counts non-empty data rows (excluding the header line) in a device CSV."""
+  if not csv_path.is_file():
+    return 0
+  count = 0
+  with csv_path.open("r", encoding="utf-8", errors="ignore") as f:
+    if not f.readline():
+      return 0
+    for line in f:
+      if line.strip():
+        count += 1
+  return count
+
+
+def format_elapsed(seconds: float) -> str:
+  """Formats elapsed seconds concisely (e.g., '14s' or '2m 05s')."""
+  secs = max(0, int(seconds))
+  mins, rem = divmod(secs, 60)
+  if mins:
+    return f"{mins}m {rem:02d}s"
+  return f"{rem}s"
+
+
+def run_interactive_pty_command(
+    cmd_text: str,
+    cwd: Path,
+    total_messages: Optional[int] = None,
+) -> Tuple[int, str]:
+  """Runs a command in a PTY, suppressing noisy logs while displaying a live progress bar.
+
+  Full raw output is still captured for error logs, bt delete extraction, and
+  reports. Interactive auth prompts (e.g., admin_session / security key) are
+  passed straight through to the terminal.
+  """
   master_fd, slave_fd = pty.openpty()
   proc = subprocess.Popen(
       cmd_text,
@@ -739,12 +941,98 @@ def run_interactive_pty_command(cmd_text: str, cwd: Path) -> Tuple[int, str]:
   except Exception:
     stdin_fd = None
 
+  start_time = time.monotonic()
+  last_render = 0.0
+  last_data_time = start_time
+  spinner_frames = ("|", "/", "-", "\\")
+  spinner_idx = 0
+
+  stage = "Starting..."
+  published = 0
+  line_buf = ""
+  last_prompt_shown = ""
+
+  def _render_status(force: bool = False) -> None:
+    nonlocal last_render, spinner_idx
+    now = time.monotonic()
+    if not force and (now - last_render) < 0.15:
+      return
+    last_render = now
+    elapsed = format_elapsed(now - start_time)
+    spinner = spinner_frames[spinner_idx % len(spinner_frames)]
+    spinner_idx += 1
+
+    if total_messages and total_messages > 0:
+      shown_published = min(published, total_messages)
+      extra = f"{stage} ({elapsed})" if published > 0 else f"{spinner} {stage} ({elapsed})"
+      render_progress_bar(
+          shown_published,
+          total_messages,
+          f"{shown_published:,}/{total_messages:,} msgs",
+          extra,
+      )
+    else:
+      sys.stdout.write(f"\r  [{spinner}] {stage} ({elapsed})\033[K")
+      sys.stdout.flush()
+
+  def _maybe_show_prompt(clean_text: str) -> None:
+    nonlocal last_prompt_shown
+    stripped = clean_text.strip()
+    if (
+        stripped
+        and stripped != last_prompt_shown
+        and INTERACTIVE_PROMPT_REGEX.search(stripped)
+    ):
+      last_prompt_shown = stripped
+      sys.stdout.write(f"\r\033[K  [Prompt] {stripped}\n")
+      sys.stdout.flush()
+
+  def _process_line(raw_line: str) -> None:
+    nonlocal stage, published
+    clean = ANSI_ESCAPE_REGEX.sub("", raw_line).strip()
+    if not clean:
+      return
+
+    m = PUBSUB_PROGRESS_REGEX.search(clean)
+    if m:
+      published = int(m.group(1).replace(",", ""))
+      stage = "Publishing to Pub/Sub"
+      _render_status(force=True)
+      return
+
+    if (
+        "Skybuild" in clean
+        or clean.startswith(("Loading:", "Analyzing:", "Building:"))
+        or "Baseline CL changed" in clean
+    ):
+      stage = "Building with Blaze..."
+    elif "Running command line:" in clean or "Picked up _JAVA_OPTIONS" in clean:
+      stage = "Starting backfill_tool..."
+    elif (
+        "Using Svelte servers" in clean
+        or 'server_name of the stub is "BackfillService"' in clean
+        or "CloudGaia" in clean
+    ):
+      if published == 0:
+        stage = "Connecting to services..."
+    elif published > 0 and (
+        "sendRpcBatch" in clean
+        or "BackfillService" in clean
+        or "backfillData" in clean
+        or "Retrying" in clean
+    ):
+      stage = "Writing to Spanner (RPC)..."
+
+    _maybe_show_prompt(clean)
+
+  _render_status(force=True)
+
   try:
     while True:
       watch_fds = [master_fd]
       if stdin_fd is not None:
         watch_fds.append(stdin_fd)
-      rlist, _, _ = select.select(watch_fds, [], [], 0.1)
+      rlist, _, _ = select.select(watch_fds, [], [], 0.15)
       if master_fd in rlist:
         try:
           data = os.read(master_fd, 4096)
@@ -752,8 +1040,19 @@ def run_interactive_pty_command(cmd_text: str, cwd: Path) -> Tuple[int, str]:
           break
         if not data:
           break
-        os.write(sys.stdout.fileno(), data)
         captured.append(data)
+        last_data_time = time.monotonic()
+        chunk_text = data.decode("utf-8", errors="replace").replace("\r", "\n")
+        line_buf += chunk_text
+        while "\n" in line_buf:
+          one_line, line_buf = line_buf.split("\n", 1)
+          _process_line(one_line)
+        _render_status()
+      else:
+        if line_buf.strip() and (time.monotonic() - last_data_time) >= 0.3:
+          _maybe_show_prompt(ANSI_ESCAPE_REGEX.sub("", line_buf))
+        _render_status()
+
       if stdin_fd is not None and stdin_fd in rlist:
         try:
           user_bytes = os.read(stdin_fd, 1024)
@@ -766,7 +1065,26 @@ def run_interactive_pty_command(cmd_text: str, cwd: Path) -> Tuple[int, str]:
   finally:
     os.close(master_fd)
 
+  if line_buf.strip():
+    _process_line(line_buf)
+
   proc.wait()
+  elapsed = format_elapsed(time.monotonic() - start_time)
+  if proc.returncode == 0 and total_messages and total_messages > 0:
+    render_progress_bar(
+        total_messages,
+        total_messages,
+        f"{total_messages:,}/{total_messages:,} msgs",
+        f"Complete ({elapsed})",
+    )
+    print()
+  elif proc.returncode == 0:
+    sys.stdout.write(f"\r  [done] Complete ({elapsed})\033[K\n")
+    sys.stdout.flush()
+  else:
+    _render_status(force=True)
+    print()
+
   output_text = b"".join(captured).decode("utf-8", errors="replace").strip()
   return proc.returncode, output_text
 
@@ -776,26 +1094,46 @@ def execute_backfill_commands(
     device_num_ids: Dict[str, str],
     cli_files: Dict[str, Path],
     step_label: str = "Step 6/6",
+    failed_devices_path: Optional[Path] = None,
 ) -> List[Dict[str, str]]:
   """Runs `cd "$(p4 g4d backfill)" && g4 sync && pwd` once, then executes each proxyId's CLI command."""
   results: List[Dict[str, str]] = []
-
-  print(
-      f'\n[{step_label}] Running initialization: cd "$(p4 g4d backfill)" && g4'
-      " sync && pwd"
+  failed_devices: List[str] = (
+      read_failed_devices(failed_devices_path)
+      if failed_devices_path is not None
+      else []
   )
+
+  def _record_failure(p_id: str) -> None:
+    if failed_devices_path is None:
+      return
+    if p_id not in failed_devices:
+      failed_devices.append(p_id)
+    write_failed_devices(failed_devices_path, failed_devices)
+
+  def _record_success(p_id: str) -> None:
+    if failed_devices_path is None:
+      return
+    if p_id in failed_devices:
+      failed_devices.remove(p_id)
+      write_failed_devices(failed_devices_path, failed_devices)
+
+  print(f"\n[{step_label}] Syncing backfill workspace...", flush=True)
   init_proc = subprocess.run(
       'cd "$(p4 g4d backfill)" && g4 sync >&2 && pwd',
       shell=True,
       executable="/bin/bash",
       text=True,
       stdout=subprocess.PIPE,
+      stderr=subprocess.PIPE,
   )
 
   if init_proc.returncode != 0:
+    stderr_detail = (init_proc.stderr or "").strip()
     err_msg = (
         'Initialization \'cd "$(p4 g4d backfill)" && g4 sync && pwd\' failed'
         f" with exit code {init_proc.returncode}."
+        + (f"\n{stderr_detail}" if stderr_detail else "")
     )
     print(f"  Error: {err_msg}", file=sys.stderr)
     for proxy_id in unique_proxy_ids:
@@ -803,6 +1141,7 @@ def execute_backfill_commands(
       log_path = write_error_log(
           cli_path, 'cd "$(p4 g4d backfill)" && g4 sync && pwd', err_msg
       )
+      _record_failure(proxy_id)
       results.append({
           "proxy_id": proxy_id,
           "device_num_id": device_num_ids[proxy_id],
@@ -828,6 +1167,7 @@ def execute_backfill_commands(
       log_path = write_error_log(
           cli_path, 'cd "$(p4 g4d backfill)" && g4 sync && pwd', err_msg
       )
+      _record_failure(proxy_id)
       results.append({
           "proxy_id": proxy_id,
           "device_num_id": device_num_ids[proxy_id],
@@ -841,26 +1181,35 @@ def execute_backfill_commands(
     return results
 
   g4d_dir = Path(lines[-1])
-  print(f"  Synced workspace directory: {g4d_dir}\n")
+  print()
 
   total = len(unique_proxy_ids)
   for idx, proxy_id in enumerate(unique_proxy_ids, start=1):
     cli_path = cli_files[proxy_id]
     cmd_text = cli_path.read_text(encoding="utf-8").strip()
+    cleaned_cmd = re.sub(
+        r'^\s*--mode=(?:"populate"|populate)\s*\\\r?\n',
+        "",
+        cmd_text,
+        flags=re.MULTILINE,
+    )
+    if cleaned_cmd != cmd_text:
+      cmd_text = cleaned_cmd
+      cli_path.write_text(cmd_text + "\n", encoding="utf-8")
 
+    is_delete_cmd = '--mode="delete"' in cmd_text or "--mode=delete" in cmd_text
+    total_messages: Optional[int] = None
     data_csv_match = re.search(r'--data_file="([^"]+)"', cmd_text)
     if data_csv_match:
       data_csv_path = Path(data_csv_match.group(1))
       if data_csv_path.is_file():
-        with data_csv_path.open("r", encoding="utf-8", errors="ignore") as df:
-          has_header = bool(df.readline())
-          has_data = bool(df.readline())
-        if has_header and not has_data:
+        row_count = count_csv_data_rows(data_csv_path)
+        if row_count == 0:
           msg = (
               f"Skipped '{proxy_id}': data CSV '{data_csv_path.name}' has 0"
               " matched data rows."
           )
-          print(f"--- [{idx}/{total}] {msg} ---\n")
+          print(f"[{idx}/{total}] {msg}\n")
           results.append({
               "proxy_id": proxy_id,
               "device_num_id": device_num_ids[proxy_id],
@@ -872,28 +1221,38 @@ def execute_backfill_commands(
               "output": msg,
           })
           continue
+        if not is_delete_cmd:
+          total_messages = row_count
 
-    print(f"--- [{idx}/{total}] Running command for proxyId '{proxy_id}' ---")
-    print(f"Command:\n{cmd_text}\n", flush=True)
+    row_info = f", {total_messages:,} rows" if total_messages else ""
+    print(
+        f"[{idx}/{total}] {proxy_id}"
+        f" (device_num_id={device_num_ids[proxy_id]}{row_info})",
+        flush=True,
+    )
 
-    returncode, output_text = run_interactive_pty_command(cmd_text, cwd=g4d_dir)
-    print()
+    returncode, output_text = run_interactive_pty_command(
+        cmd_text, cwd=g4d_dir, total_messages=total_messages
+    )
 
     bt_cmds = "\n".join(extract_bt_delete_commands(output_text))
 
     if returncode == 0:
       status = "SUCCEEDED"
       error_log_str = ""
+      _record_success(proxy_id)
+      removed_logs = delete_error_logs(cli_path)
+      print(f"  Status: SUCCEEDED (exit code 0)")
+      for removed_log in removed_logs:
+        print(f"  Deleted previous error log: {removed_log}")
+      print()
     else:
       status = "FAILED"
       log_path = write_error_log(cli_path, cmd_text, output_text)
       error_log_str = str(log_path)
-      print(f"  Full error log saved to: {log_path}")
-
-    print(
-        f"--- [{idx}/{total}] {proxy_id}: {status} (exit code"
-        f" {returncode}) ---\n"
-    )
+      _record_failure(proxy_id)
+      print(f"  Status: FAILED (exit code {returncode})")
+      print(f"  Error log: {log_path}\n")
 
     trimmed_output = (
         output_text[-2000:] if len(output_text) > 2000 else output_text
@@ -925,8 +1284,7 @@ def prompt_operation_mode() -> str:
   """Prompts the user to choose Populate mode or Delete mode."""
   print(
       "Select Backfill Tool operation mode:\n"
-      "  1. Populate Mode (--mode=\"populate\": extract BMS CSV timeseries &"
-      " backfill)\n"
+      "  1. Populate Mode (extract BMS CSV timeseries & backfill)\n"
       "  2. Delete Mode   (--mode=\"delete\": generate & run delete commands"
       " for a start/end window)"
   )
@@ -985,7 +1343,7 @@ def run_delete_workflow(root_dir: Path, report_path: Path) -> None:
     end_ts = prompt_delete_timestamp(
         "Enter delete End Timestamp   (e.g., 2025-05-06 16:00:00-07:00): "
     )
-    bug_number = prompt_non_empty("Enter bug number (e.g., b/580954604): ")
+    bug_number = prompt_non_empty("Enter bug number (e.g., b/593181297): ")
 
     print("\n[Step 2/3] Generating per-proxyId delete CSVs and CLI files...")
     total_proxies = len(unique_proxy_ids)
@@ -1020,11 +1378,19 @@ def run_delete_workflow(root_dir: Path, report_path: Path) -> None:
         root_dir
     )
 
+  failed_devices_path = (root_dir / FAILED_DEVICES_FILENAME).resolve()
+  is_retry_subset = False
+  if start_step == 3:
+    unique_proxy_ids, is_retry_subset = maybe_filter_to_failed_devices(
+        root_dir, unique_proxy_ids, cli_files
+    )
+
   cli_results = execute_backfill_commands(
       unique_proxy_ids=unique_proxy_ids,
       device_num_ids=device_num_ids,
       cli_files=cli_files,
       step_label="Step 3/3",
+      failed_devices_path=failed_devices_path,
   )
 
   summary_path = write_delete_summary_file(root_dir, cli_results)
@@ -1033,16 +1399,25 @@ def run_delete_workflow(root_dir: Path, report_path: Path) -> None:
       mappings=None,
       broken_timestamps=None,
       cli_results=cli_results,
+      merge_cli_results=is_retry_subset,
   )
 
   succeeded = sum(1 for r in cli_results if r["status"] == "SUCCEEDED")
   failed = sum(1 for r in cli_results if r["status"].startswith("FAILED"))
+  remaining_failed = read_failed_devices(failed_devices_path)
+  failed_note = (
+      f"\nFailed devices list ({len(remaining_failed)} remaining):\n"
+      f"  {failed_devices_path}"
+      if remaining_failed
+      else "\nNo failed devices remaining."
+  )
   print(
       f"\nDone! Delete CLI commands succeeded: {succeeded}, failed: {failed}.\n"
       f"Extracted 'bt delete' commands summary (ready for Carson bug):\n"
       f"  {summary_path}\n"
-      f"Excel report updated at:\n  {report_path}"
+      f"Excel report updated at:\n  {report_path}{failed_note}"
   )
+  ring_completion_bell()
 
 
 def run_populate_workflow(root_dir: Path, report_path: Path) -> None:
@@ -1126,7 +1501,7 @@ def run_populate_workflow(root_dir: Path, report_path: Path) -> None:
       )
 
   if start_step <= 4:
-    bug_number = prompt_non_empty("Enter bug number (e.g., b/580954604): ")
+    bug_number = prompt_non_empty("Enter bug number (e.g., b/593181297): ")
     print("\n[Step 4/6] Generating per-proxyId CSVs and CLI command files...")
     assert mappings is not None
     total_proxies = len(unique_proxy_ids)
@@ -1192,11 +1567,19 @@ def run_populate_workflow(root_dir: Path, report_path: Path) -> None:
       print(f"\nSkipped CLI execution. Report available at: {report_path}")
       return
 
+  failed_devices_path = (root_dir / FAILED_DEVICES_FILENAME).resolve()
+  is_retry_subset = False
+  if start_step >= 5:
+    unique_proxy_ids, is_retry_subset = maybe_filter_to_failed_devices(
+        root_dir, unique_proxy_ids, cli_files
+    )
+
   cli_results = execute_backfill_commands(
       unique_proxy_ids=unique_proxy_ids,
       device_num_ids=device_num_ids,
       cli_files=cli_files,
       step_label="Step 6/6",
+      failed_devices_path=failed_devices_path,
   )
 
   write_matching_and_cli_report(
@@ -1204,14 +1587,23 @@ def run_populate_workflow(root_dir: Path, report_path: Path) -> None:
       mappings if start_step <= 3 else None,
       broken_timestamps=broken_timestamps if start_step <= 3 else None,
       cli_results=cli_results,
+      merge_cli_results=is_retry_subset,
   )
   succeeded = sum(1 for r in cli_results if r["status"] == "SUCCEEDED")
   failed = sum(1 for r in cli_results if r["status"].startswith("FAILED"))
   skipped = len(cli_results) - succeeded - failed
+  remaining_failed = read_failed_devices(failed_devices_path)
+  failed_note = (
+      f"\nFailed devices list ({len(remaining_failed)} remaining):\n"
+      f"  {failed_devices_path}"
+      if remaining_failed
+      else "\nNo failed devices remaining."
+  )
   print(
       f"\nDone! CLI commands succeeded: {succeeded}, failed: {failed}, skipped:"
-      f" {skipped}.\nFull report saved to:\n  {report_path}"
+      f" {skipped}.\nFull report saved to:\n  {report_path}{failed_note}"
   )
+  ring_completion_bell()
 
 
 def main() -> None:
